@@ -274,6 +274,8 @@ pub(crate) fn packet(main: &FramePacket, job: &SecondViewJob) -> FramePacket {
             height,
             vsync: main.surface.vsync,
             fg_allowed: main.surface.fg_allowed,
+            // (drawn into its own texture, never a window's image)
+            minimised: false,
         },
         settings: picture_settings(main.settings),
         hover: None,
