@@ -1878,6 +1878,11 @@ fn shade_material(in: VsOut, m: Material) -> Shaded {
             fiber_direct = mean < SCREEN_SOLID_ALPHA && (frame.light_mode.w & TRACED_BLEND_DEPTH) != 0u;
             if (fiber_direct) {
                 read_layer_direct(in.clip.xy, distance(in.world_pos, frame.camera_pos.xyz));
+                // the sky, the openness and the bounce at its own depth,
+                // in the place of the screen's (common.wgsl `screen_sky`)
+                if (screen_gi_weight < 1.0) {
+                    layer_sky = sky_at_layer(in.clip.xy, distance(in.world_pos, frame.camera_pos.xyz));
+                }
             }
         }
         if (!fiber_direct && in_depth && screen_share < 1.0 && rec.base_color.a > SCREEN_BLEND_ALPHA && !in_reflection_pass() &&

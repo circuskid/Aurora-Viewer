@@ -594,6 +594,59 @@ fn sky_on_fading_fur_interpolates_only_its_own_receivers_gpu() {
     }
 }
 
+/// A fiber (hair, a lip gloss: `screen_gi_weight` 0) takes the sky's share,
+/// the openness and the bounced light traced at its own depth, not the
+/// whole open sky; a solid face keeps the screen's, a face between mixes
+/// the two, and a fiber with nothing traced at its depth stays open.
+#[test]
+fn a_fiber_takes_the_sky_and_the_bounce_of_its_own_depth_gpu() {
+    let common = include_str!("shaders/common.wgsl").replace("\r\n", "\n");
+    let stubbed = |name: &str, constants: &[&str]| {
+        shader_function(&common, name, constants)
+            .replace("textureSampleLevel(il_tex, lin_clamp, screen_uv(frag), 0.0).a", "0.2")
+            .replace("textureSampleLevel(il_tex, lin_clamp, screen_uv(frag), 0.0).rgb", "vec3<f32>(0.4)")
+            .replace("textureDimensions(gi_open_tex)", "vec2<u32>(2u, 4u)")
+            .replace("textureSampleLevel(gi_open_tex, lin_clamp, at, 0.0).g", "0.3")
+    };
+    let source = String::from(
+        "struct Frame { light_mode: vec4<u32> }\nvar<private> frame: Frame;\n\
+         var<private> screen_gi_weight: f32;\nvar<private> traced_room_share: f32 = 1.0;\n\
+         var<private> layer_sky: vec2<f32>;\nvar<private> layer_bounce: vec3<f32>;\n\
+         fn in_reflection_pass() -> bool { return false; }\nfn reflection_open() -> f32 { return 1.0; }\n\
+         fn screen_uv(p: vec2<f32>) -> vec2<f32> { return p; }\nfn screen_terms() -> f32 { return 1.0; }\n\
+         fn screen_ao(frag: vec2<f32>) -> f32 { return 1.0; }\n",
+    ) + &stubbed("screen_sky", &["TRACED_SKY", "SCREEN_INDIRECT"])
+        + &stubbed("screen_open", &[])
+        + &stubbed("screen_indirect", &[])
+        + "fn rule(v: vec4<f32>) -> f32 {
+    frame.light_mode = vec4<u32>(0u, 0u, SCREEN_INDIRECT, TRACED_SKY);
+    screen_gi_weight = v.x;
+    layer_sky = vec2<f32>(v.y);
+    layer_bounce = vec3<f32>(v.y);
+    if (v.z == 0.0) { return screen_sky(vec2<f32>(0.5)); }
+    if (v.z == 1.0) { return screen_open(vec2<f32>(0.5)); }
+    return screen_indirect(vec2<f32>(0.5)).r;
+}";
+    // (weight, the layer's sky and bounce, which term)
+    let inputs = [
+        [0.0, 0.1, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.1, 0.0, 0.0],
+        [0.5, 0.1, 0.0, 0.0],
+        [0.0, 0.1, 1.0, 0.0],
+        [1.0, 0.1, 1.0, 0.0],
+        [0.0, 0.25, 2.0, 0.0],
+        [1.0, 0.25, 2.0, 0.0],
+        [0.5, 0.25, 2.0, 0.0],
+    ];
+    let Some(values) = evaluate(&source, &inputs) else {
+        return;
+    };
+    for (value, expected) in values.iter().zip([0.1, 1.0, 0.2, 0.15, 0.1, 0.3, 0.25, 0.4, 0.325]) {
+        assert!((value - expected).abs() < 1e-5, "{values:?}");
+    }
+}
+
 #[test]
 fn sparse_fibers_keep_the_solid_lighting_guide_on_the_background_gpu() {
     let common = include_str!("shaders/common.wgsl").replace("\r\n", "\n");

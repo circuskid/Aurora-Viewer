@@ -2080,7 +2080,10 @@ var<private> contact_glass: f32 = 1.0;
 // represents the layer being shaded.
 var<private> traced_room_share: f32 = 1.0;
 // Screen GI describes one receiver per pixel. Overlapping rigged alpha cards
-// instead take their ambient light from the environment probes at the fragment.
+// instead take their ambient light from the environment probes at the
+// fragment, with the sky's share, the openness and the bounced light traced
+// at their own depth (`layer_sky`, `layer_bounce`; 1, 1 and none where no
+// traced surface lies there).
 var<private> screen_gi_weight: f32 = 1.0;
 var<private> layer_sky: vec2<f32> = vec2<f32>(1.0);
 var<private> layer_bounce: vec3<f32>;
@@ -2552,11 +2555,15 @@ fn screen_indirect(frag: vec2<f32>) -> vec3<f32> {
     if ((frame.light_mode.z & SCREEN_INDIRECT) == 0u || in_reflection_pass()) {
         return vec3<f32>(0.0);
     }
-    if (screen_gi_weight <= 0.0) { return vec3<f32>(0.0); }
+    // a fiber's own share (`screen_gi_weight`): the light bounced at its
+    // depth (`sky_at_layer`), none where no traced surface lies there
+    let ao = screen_ao(frag);
+    let own = layer_bounce * (1.0 - screen_gi_weight) * ao;
+    if (screen_gi_weight <= 0.0) { return own; }
     let foreground = layer_bounce * min(1.0 - traced_room_share, 1.0 - share);
-    let ao = screen_ao(frag) * screen_gi_weight;
-    if (share <= 0.0) { return foreground * ao; }
-    return (textureSampleLevel(il_tex, lin_clamp, screen_uv(frag), 0.0).rgb * share + foreground) * ao;
+    let weighted = ao * screen_gi_weight;
+    if (share <= 0.0) { return foreground * weighted + own; }
+    return (textureSampleLevel(il_tex, lin_clamp, screen_uv(frag), 0.0).rgb * share + foreground) * weighted + own;
 }
 
 // `screen_sky` and `screen_open` in a reflection pass, which has no screen
@@ -2578,9 +2585,11 @@ fn reflection_open() -> f32 {
 // room, the shade of a roof or a tree), 1 without them and in reflection
 // passes (the HUD is fullbright). A face the indirect light's depth does
 // not hold (a translucent pane, the snow) takes the sky of what lies behind
-// it, most often the same room. The light the surfaces around bounce stays the
-// traced indirect light's (`screen_indirect`), so that none is counted
-// twice. An Aurora difference, with the traced indirect light only: the
+// it, most often the same room. A fiber (`screen_gi_weight`) takes the sky
+// at its own depth: given the whole sky, hair, a lip gloss and the eyes
+// stayed bright as out in the open in a dark room. The light the surfaces
+// around bounce stays the traced indirect light's (`screen_indirect`), so
+// that none is counted twice. An Aurora difference, with the traced indirect light only: the
 // Legacy Viewer's sky ambient reaches every place alike, darkened by its
 // screen-space occlusion alone.
 fn screen_sky(frag: vec2<f32>) -> f32 {
@@ -2590,9 +2599,9 @@ fn screen_sky(frag: vec2<f32>) -> f32 {
     if ((frame.light_mode.w & TRACED_SKY) == 0u || (frame.light_mode.z & SCREEN_INDIRECT) == 0u) {
         return 1.0;
     }
-    if (screen_gi_weight <= 0.0) { return 1.0; }
+    if (screen_gi_weight <= 0.0) { return layer_sky.x; }
     let sky = clamp(textureSampleLevel(il_tex, lin_clamp, screen_uv(frag), 0.0).a, 0.0, 1.0);
-    return mix(1.0, mix(layer_sky.x, sky, traced_room_share), screen_gi_weight);
+    return mix(layer_sky.x, mix(layer_sky.x, sky, traced_room_share), screen_gi_weight);
 }
 
 // How open the place of the fragment at `frag` is, whatever its normal
@@ -2605,12 +2614,12 @@ fn screen_open(frag: vec2<f32>) -> f32 {
     if ((frame.light_mode.w & TRACED_SKY) == 0u || (frame.light_mode.z & SCREEN_INDIRECT) == 0u) {
         return 1.0;
     }
-    if (screen_gi_weight <= 0.0) { return 1.0; }
+    if (screen_gi_weight <= 0.0) { return layer_sky.y; }
     let size = vec2<f32>(textureDimensions(gi_open_tex));
     let uv = screen_uv(frag);
     let at = vec2<f32>(uv.x, clamp(uv.y * 0.5, 0.5 / size.y, 0.5 - 0.5 / size.y));
     let openness = clamp(textureSampleLevel(gi_open_tex, lin_clamp, at, 0.0).g, 0.0, 1.0);
-    return mix(1.0, mix(layer_sky.y, openness, traced_room_share), screen_gi_weight);
+    return mix(layer_sky.y, mix(layer_sky.y, openness, traced_room_share), screen_gi_weight);
 }
 
 // The solid angle two spherical caps share, divided by 2 pi: caps of

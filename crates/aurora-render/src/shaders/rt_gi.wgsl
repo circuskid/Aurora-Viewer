@@ -1118,7 +1118,13 @@ fn gi_sky_pixel(id: vec3<u32>) {
     var visibility = vec2<f32>(1.0);
     if (params.lamps.w > 0.5) {
         let layer = textureLoad(sky_layer, hp, 0);
-        if (!direct_only_layer(layer.w) && layer.z > 0.0 && (guide.z <= 0.0 || layer.z <= guide.z + max(0.03, 0.01 * layer.z))) {
+        // A direct-only fiber (hair, a lip gloss, lashes, nails: a rigged
+        // blended face of mostly empty texture) takes its sky and the light
+        // bounced at its depth here too, though no point of its own is
+        // traced (`gi_surface`): without them it took the whole sky's
+        // ambient, bright as out in the open in a dark room
+        // (common.wgsl `screen_sky`, object.wgsl `shade_material`).
+        if (layer.z > 0.0 && (guide.z <= 0.0 || layer.z <= guide.z + max(0.03, 0.01 * layer.z))) {
             layer_distance = layer.z;
             let n = mesh_normal(layer.xy);
             if (abs(guide.z - layer.z) <= max(0.01, 0.002 * layer.z) && dot(n, unpack_normal(guide.xy)) > 0.98) {
