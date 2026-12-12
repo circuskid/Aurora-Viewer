@@ -114,9 +114,11 @@ What each part tells the one who fixes it:
   not restore the previous version is still reported. On Linux, where no
   watcher outlives the viewer, a kernel line `Killed process <pid>` of the
   out-of-memory killer, for the session's own process and dated from its
-  start on (its pid may have been another's before), among the kernel
-  records read for "OS GPU reset records" (`journalctl`, or `dmesg` when
-  the journal gives no kernel line and the system has not restarted since),
+  start on, or from its last sign of life when a clock set back during the
+  session dates the start later (its pid may have been another's before),
+  among the kernel records read for "OS GPU reset records" (`journalctl`,
+  or `dmesg` when the journal gives no kernel line and the system has not
+  restarted since),
   makes it read "seen in the kernel log: the out-of-memory killer ended the
   viewer", "at its memory limit (control group)" when the kernel names one.
   After a restart only the journal is read, up to the next boot's start,

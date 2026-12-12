@@ -170,18 +170,19 @@ pub fn collect(dir: &Path, unix: Option<u64>, pid: u32, started: u64) {
         .then(|| output_before(std::process::Command::new("dmesg").args(["--time-format=raw"]), deadline).ok())
         .flatten()
         .filter(|output| output.status.success());
-    // The kill search starts with the session's process (`in_session`); the
-    // GPU records keep the whole window.
+    // The kill search starts with the session's process; the GPU records
+    // keep the whole window.
+    let kill_since = kill_search_start(since, started, unix);
     let capped;
     let (lines, records_capped) = if let Some(output) = dmesg {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, dmesg_in_window(&text, boot, since.max(started), until), pid);
+        note_oom_kill(dir, dmesg_in_window(&text, boot, kill_since, until), pid);
         parse_dmesg(&text, boot, since, until)
     } else if let Some(output) = journal {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize || output.stdout.iter().filter(|&&byte| byte == b'\n').count() >= 1000;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, in_session(&text, started, kill_until), pid);
+        note_oom_kill(dir, in_session(&text, kill_since, kill_until), pid);
         parse_journal(&text)
     } else {
         let _ = std::fs::write(dir.join("os-gpu-events.status"), public_status(None));
@@ -577,12 +578,20 @@ fn fallback_until(boot: &SessionBoot, since: u64, until: u64) -> Option<u64> {
         .then(|| boot.next.map_or(until, |next| until.min(next)))
 }
 
-/// The journal lines of the session's process, from its start to the next
-/// boot. The window opens 120 s before the last sign of life, and the
-/// process's pid may have been another's before it started: a process of
-/// an earlier session, or of the boot before a restart. A kill line dated
-/// in the next boot (the query ends on its whole second) is another
-/// process's too.
+/// Where the search for the session's kill starts: the session's start, or
+/// its last sign of life `unix` when the start is later, a clock set back
+/// during the session. The window opens 120 s before the last sign of life,
+/// and the process's pid may have been another's before it started: a
+/// process of an earlier session, or of the boot before a restart. Both
+/// bounds come after that other process's end; the last sign of life is
+/// never past the window's end.
+#[cfg(target_os = "linux")]
+fn kill_search_start(since: u64, started: u64, unix: u64) -> u64 {
+    since.max(started.min(unix))
+}
+
+/// The journal lines from `started` to the next boot: a kill line dated in
+/// the next boot (the query ends on its whole second) is another process's.
 #[cfg(target_os = "linux")]
 fn in_session(text: &str, started: u64, restarted: Option<u64>) -> impl Iterator<Item = &str> {
     text.lines()
@@ -765,15 +774,37 @@ mod tests {
         // A kill in the session's first second still counts.
         let first = "1050.0 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
         assert_eq!(oom_kill_of(in_session(first, 1_050, None), 4242), Some(first));
-        // dmesg, booted at 900: the same kills 100 s and 190 s after boot;
-        // the kill search opens at the session's start, past the window's.
+        // dmesg, booted at 900: the same kills 100 s and 190 s after boot.
+        let start = kill_search_start(980, 1_050, 1_100);
+        assert_eq!(start, 1_050);
         let dmesg = "[ 100.5] Out of memory: Killed process 4242 (aurora-viewer)\n";
-        assert_eq!(oom_kill_of(dmesg_in_window(dmesg, 900, 1_050, 1_400), 4242), None);
+        assert_eq!(oom_kill_of(dmesg_in_window(dmesg, 900, start, 1_400), 4242), None);
         let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 190.5] Out of memory: Killed process 4242 (y)\n";
         assert_eq!(
-            oom_kill_of(dmesg_in_window(dmesg, 900, 1_050, 1_400), 4242),
+            oom_kill_of(dmesg_in_window(dmesg, 900, start, 1_400), 4242),
             Some("[ 190.5] Out of memory: Killed process 4242 (y)")
         );
+    }
+
+    #[test]
+    fn a_clock_set_back_during_the_session_keeps_its_kill() {
+        // Started with the clock 4_000 s ahead (5_050), set back since: the
+        // last sign of life (1_100) and the kill (1_100.5) carry the right
+        // time. The search starts at the last sign of life, still after the
+        // earlier process's kill (1_000.5).
+        let start = kill_search_start(980, 5_050, 1_100);
+        assert_eq!(start, 1_100);
+        let before = "1000.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
+        let kill = "1100.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
+        let journal = format!("{before}\n{kill}\n");
+        assert_eq!(oom_kill_of(in_session(&journal, start, None), 4242), Some(kill));
+        let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 200.5] Out of memory: Killed process 4242 (y)\n";
+        assert_eq!(
+            oom_kill_of(dmesg_in_window(dmesg, 900, start, 1_400), 4242),
+            Some("[ 200.5] Out of memory: Killed process 4242 (y)")
+        );
+        // A record without a start (0) searches the whole window.
+        assert_eq!(kill_search_start(980, 0, 1_100), 980);
     }
 
     #[test]
