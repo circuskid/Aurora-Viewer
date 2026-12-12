@@ -172,17 +172,34 @@ pub fn collect(dir: &Path, unix: Option<u64>, pid: u32, started: u64) {
         .filter(|output| output.status.success());
     // The kill search starts with the session's process; the GPU records
     // keep the whole window.
-    let kill_since = kill_search_start(since, started, unix);
     let capped;
     let (lines, records_capped) = if let Some(output) = dmesg {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, dmesg_in_window(&text, boot, kill_since, until), pid);
+        note_oom_kill(
+            dir,
+            dmesg_in_window(&text, boot, dmesg_kill_start(since, started, unix), until),
+            pid,
+        );
         parse_dmesg(&text, boot, since, until)
     } else if let Some(output) = journal {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize || output.stdout.iter().filter(|&&byte| byte == b'\n').count() >= 1000;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, in_session(&text, kill_since, kill_until), pid);
+        // The session's boot: the current one, or the one before a restart.
+        let own_boot = match restarted {
+            Some(_) => session_boot.as_ref().map(|boot| boot.id.clone()),
+            None => std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .and_then(|raw| boot_id_of(&raw)),
+        };
+        match journal_kill_search(since, started, unix, own_boot.as_deref()) {
+            (from, None) => note_oom_kill(dir, in_session(&text, from, kill_until), pid),
+            (from, Some(id)) => {
+                if let Some(kill) = query(Some(id), until) {
+                    note_oom_kill(dir, in_session(&String::from_utf8_lossy(&kill.stdout), from, kill_until), pid);
+                }
+            }
+        }
         parse_journal(&text)
     } else {
         let _ = std::fs::write(dir.join("os-gpu-events.status"), public_status(None));
@@ -583,19 +600,50 @@ fn fallback_until(boot: &SessionBoot, since: u64, until: u64) -> Option<u64> {
 /// during the session. The window opens 120 s before the last sign of life,
 /// and the process's pid may have been another's before it started: a
 /// process of an earlier session, or of the boot before a restart. Both
-/// bounds come after that other process's end; the last sign of life is
-/// never past the window's end.
+/// bounds come after that other process's end in the same boot; the last
+/// sign of life is never past the window's end.
 #[cfg(target_os = "linux")]
 fn kill_search_start(since: u64, started: u64, unix: u64) -> u64 {
     since.max(started.min(unix))
 }
 
-/// The journal lines from `started` to the next boot: a kill line dated in
+/// The `dmesg` kill search starts a second earlier: its date adds the
+/// whole seconds since boot to the boot's whole second, up to two seconds
+/// early, while the session's start and its last sign of life are whole
+/// seconds of the clock itself. `dmesg` holds the current boot only.
+#[cfg(target_os = "linux")]
+fn dmesg_kill_start(since: u64, started: u64, unix: u64) -> u64 {
+    kill_search_start(since, started, unix).saturating_sub(1)
+}
+
+/// The journal's kill search: where it starts, and the boot whose lines it
+/// reads, None for the query's own. A clock set back during the session
+/// dates its start after its last sign of life: the search starts at the
+/// last sign of life, and since a clock ahead in an earlier boot can date
+/// that boot's lines after it too, it reads the session's boot (`boot`)
+/// only. With that boot unknown, the search keeps the session's start.
+#[cfg(target_os = "linux")]
+fn journal_kill_search(since: u64, started: u64, unix: u64, boot: Option<&str>) -> (u64, Option<&str>) {
+    match boot {
+        Some(boot) if started > unix => (kill_search_start(since, started, unix), Some(boot)),
+        _ => (since.max(started), None),
+    }
+}
+
+/// The kernel's `boot_id` as the journal writes it: 32 hexadecimal digits,
+/// without the dashes.
+#[cfg(target_os = "linux")]
+fn boot_id_of(raw: &str) -> Option<String> {
+    let id: String = raw.trim().chars().filter(|c| *c != '-').collect();
+    (id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+/// The journal lines from `from` to the next boot: a kill line dated in
 /// the next boot (the query ends on its whole second) is another process's.
 #[cfg(target_os = "linux")]
-fn in_session(text: &str, started: u64, restarted: Option<u64>) -> impl Iterator<Item = &str> {
+fn in_session(text: &str, from: u64, restarted: Option<u64>) -> impl Iterator<Item = &str> {
     text.lines()
-        .filter(move |line| journal_unix(line).is_some_and(|time| time >= started && restarted.is_none_or(|boot| time < boot)))
+        .filter(move |line| journal_unix(line).is_some_and(|time| time >= from && restarted.is_none_or(|boot| time < boot)))
 }
 
 /// The `dmesg --time-format=raw` lines dated inside the window.
@@ -774,9 +822,10 @@ mod tests {
         // A kill in the session's first second still counts.
         let first = "1050.0 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
         assert_eq!(oom_kill_of(in_session(first, 1_050, None), 4242), Some(first));
+        assert_eq!(journal_kill_search(980, 1_050, 1_100, Some("b")), (1_050, None));
         // dmesg, booted at 900: the same kills 100 s and 190 s after boot.
-        let start = kill_search_start(980, 1_050, 1_100);
-        assert_eq!(start, 1_050);
+        let start = dmesg_kill_start(980, 1_050, 1_100);
+        assert_eq!(start, 1_049);
         let dmesg = "[ 100.5] Out of memory: Killed process 4242 (aurora-viewer)\n";
         assert_eq!(oom_kill_of(dmesg_in_window(dmesg, 900, start, 1_400), 4242), None);
         let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 190.5] Out of memory: Killed process 4242 (y)\n";
@@ -791,20 +840,41 @@ mod tests {
         // Started with the clock 4_000 s ahead (5_050), set back since: the
         // last sign of life (1_100) and the kill (1_100.5) carry the right
         // time. The search starts at the last sign of life, still after the
-        // earlier process's kill (1_000.5).
-        let start = kill_search_start(980, 5_050, 1_100);
-        assert_eq!(start, 1_100);
+        // earlier process's kill (1_000.5), in the session's boot only.
+        let (start, boot) = journal_kill_search(980, 5_050, 1_100, Some("b"));
+        assert_eq!((start, boot), (1_100, Some("b")));
         let before = "1000.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
         let kill = "1100.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
         let journal = format!("{before}\n{kill}\n");
         assert_eq!(oom_kill_of(in_session(&journal, start, None), 4242), Some(kill));
-        let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 200.5] Out of memory: Killed process 4242 (y)\n";
+        // With the session's boot unknown, every boot's lines: a clock ahead
+        // in an earlier boot could date its kill after the last sign of
+        // life, so the search keeps the session's start.
+        assert_eq!(journal_kill_search(980, 5_050, 1_100, None), (5_050, None));
+        // dmesg, booted at 900.9 (900 in whole seconds), the last sign of
+        // life at 1_101.0: the kill 0.2 s later is 200.3 s after boot, dated
+        // 1_100, and kept; the earlier process's kill is not.
+        let start = dmesg_kill_start(980, 5_050, 1_101);
+        let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 200.3] Out of memory: Killed process 4242 (y)\n";
         assert_eq!(
             oom_kill_of(dmesg_in_window(dmesg, 900, start, 1_400), 4242),
-            Some("[ 200.5] Out of memory: Killed process 4242 (y)")
+            Some("[ 200.3] Out of memory: Killed process 4242 (y)")
+        );
+        assert_eq!(
+            oom_kill_of(dmesg_in_window(dmesg, 900, kill_search_start(980, 5_050, 1_101), 1_400), 4242),
+            None
         );
         // A record without a start (0) searches the whole window.
-        assert_eq!(kill_search_start(980, 0, 1_100), 980);
+        assert_eq!(journal_kill_search(980, 0, 1_100, Some("b")), (980, None));
+        assert_eq!(dmesg_kill_start(980, 0, 1_100), 979);
+    }
+
+    #[test]
+    fn the_journal_names_a_boot_without_its_dashes() {
+        let id = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(boot_id_of("01234567-89ab-cdef-0123-456789ABCDEF\n").as_deref(), Some(id));
+        assert_eq!(boot_id_of("0123-x"), None);
+        assert_eq!(boot_id_of(""), None);
     }
 
     #[test]
