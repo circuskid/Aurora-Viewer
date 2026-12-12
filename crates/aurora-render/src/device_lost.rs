@@ -1805,6 +1805,23 @@ mod tests {
         assert!(configured, "a working device's configuration runs");
     }
 
+    /// A wait that finds the device lost (wgpu's panic in `poll`, which
+    /// `poll_guarded` gives as `None`) marks the loss: the mark the
+    /// swapchain configuration's wait leaves for `present::settled`.
+    #[test]
+    fn a_wait_that_finds_the_loss_marks_it() {
+        let _turn = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let lost = DeviceLost::for_new_renderer();
+        assert!(!lost.get());
+        assert!(
+            lost.timed_poll(wgpu::PollType::wait_indefinitely(), Instant::now, |_| None)
+                .is_none()
+        );
+        assert!(lost.get());
+        assert_eq!(loss_details().map(|(_, _, seen)| seen), Some("wait"));
+        let _next = DeviceLost::for_new_renderer();
+    }
+
     #[test]
     fn each_renderer_of_a_run_takes_the_next_loss_of_the_list() {
         assert_eq!(demo_frame_of(true, Some("600,700, 800"), 0), Some(600));
