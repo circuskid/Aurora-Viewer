@@ -218,9 +218,15 @@ fn configure_locked(
 /// finds nothing left, so it costs no GPU time. A poll after it, without waiting, finishes in the record what
 /// another thread submitted in between when wgpu's wait emptied the queue
 /// (a refusal for that work, `GpuWaitTimeout`, leaves it unfinished until
-/// later news). Neither reads a device already lost.
+/// later news). Neither reads a device already lost, and a device lost
+/// before or during the wait (which marks it) is not configured: the
+/// device-lost flag stops every draw, and the surface is left to the
+/// recovery, as [`try_configure`] leaves it.
 pub(crate) fn settled(device: &wgpu::Device, lost: &crate::device_lost::DeviceLost, configure: impl FnOnce()) {
     let _ = lost.wait(device);
+    if lost.get() {
+        return;
+    }
     configure();
     lost.poll(device);
 }

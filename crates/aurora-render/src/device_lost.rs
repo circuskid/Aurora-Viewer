@@ -1782,6 +1782,29 @@ mod tests {
         assert!(lost.work.lock().is_ok_and(|w| w.outstanding.is_empty() && w.finished.is_some()));
     }
 
+    /// On the GPU: a device lost before the configuration's wait, or found
+    /// lost by it (both marked by then), is not configured.
+    #[test]
+    fn a_swapchain_configuration_on_a_lost_device_is_skipped() {
+        let _gpu = crate::test_gpu::lock();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("GPU device");
+        let lost = DeviceLost::default();
+        // (marked as the callback or the wait would, without the loss on
+        // record: that is the running renderer's)
+        lost.lost.store(true, Ordering::Release);
+        let mut configured = false;
+        crate::present::settled(&device, &lost, || configured = true);
+        assert!(!configured, "a lost device's configuration is skipped");
+        let working = DeviceLost::default();
+        crate::present::settled(&device, &working, || configured = true);
+        assert!(configured, "a working device's configuration runs");
+    }
+
     #[test]
     fn each_renderer_of_a_run_takes_the_next_loss_of_the_list() {
         assert_eq!(demo_frame_of(true, Some("600,700, 800"), 0), Some(600));
