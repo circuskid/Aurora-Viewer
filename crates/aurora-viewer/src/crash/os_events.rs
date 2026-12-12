@@ -170,9 +170,9 @@ pub fn collect(dir: &Path, unix: Option<u64>, pid: u32, started: u64) {
         .then(|| output_before(std::process::Command::new("dmesg").args(["--time-format=raw"]), deadline).ok())
         .flatten()
         .filter(|output| output.status.success());
+    let capped;
     // The kill search starts with the session's process; the GPU records
     // keep the whole window.
-    let capped;
     let (lines, records_capped) = if let Some(output) = dmesg {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize;
         let text = String::from_utf8_lossy(&output.stdout);
@@ -585,11 +585,12 @@ fn fallback_until(boot: &SessionBoot, since: u64, until: u64) -> Option<u64> {
 /// its last sign of life `unix` when the start is later, a clock set back
 /// during the session. The window opens 120 s before the last sign of life,
 /// and the process's pid may have been another's before it started: a
-/// process of an earlier session, or of the boot before a restart. Both
-/// bounds come after that other process's end; the last sign of life is
-/// never past the window's end. Past a clock set back, an earlier boot
-/// whose clock was ahead too could date a kill of the same pid after the
-/// last sign of life: the search takes it then.
+/// process of an earlier session, or of the boot before a restart, whose
+/// kill the session's start keeps out while the clock is right. Past a
+/// clock set back, a kill of the same pid dated by a clock ahead, earlier
+/// in the same boot or in an earlier boot the query reads, can fall after
+/// the last sign of life: the search takes it then. The last sign of life
+/// is never past the window's end.
 #[cfg(target_os = "linux")]
 fn kill_search_start(since: u64, started: u64, unix: u64) -> u64 {
     since.max(started.min(unix))
