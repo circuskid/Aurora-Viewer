@@ -113,7 +113,8 @@ What each part tells the one who fixes it:
   coming back with its "did not complete" notice; a rollback that could
   not restore the previous version is still reported. On Linux, where no
   watcher outlives the viewer, a kernel line `Killed process <pid>` of the
-  out-of-memory killer, for the session's own process and among the kernel
+  out-of-memory killer, for the session's own process and dated from its
+  start on (its pid may have been another's before), among the kernel
   records read for "OS GPU reset records" (`journalctl`, or `dmesg` when
   the journal gives no kernel line and the system has not restarted since),
   makes it read "seen in the kernel log: the out-of-memory killer ended the

@@ -103,7 +103,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> std::io::Result<std::proc
 }
 
 #[cfg(target_os = "linux")]
-pub fn collect(dir: &Path, unix: Option<u64>, pid: u32) {
+pub fn collect(dir: &Path, unix: Option<u64>, pid: u32, started: u64) {
     let Some(unix) = unix else {
         let _ = std::fs::write(dir.join("os-gpu-events.status"), "not collected: crash time unavailable");
         return;
@@ -170,16 +170,18 @@ pub fn collect(dir: &Path, unix: Option<u64>, pid: u32) {
         .then(|| output_before(std::process::Command::new("dmesg").args(["--time-format=raw"]), deadline).ok())
         .flatten()
         .filter(|output| output.status.success());
+    // The kill search starts with the session's process (`in_session`); the
+    // GPU records keep the whole window.
     let capped;
     let (lines, records_capped) = if let Some(output) = dmesg {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, dmesg_in_window(&text, boot, since, until), pid);
+        note_oom_kill(dir, dmesg_in_window(&text, boot, since.max(started), until), pid);
         parse_dmesg(&text, boot, since, until)
     } else if let Some(output) = journal {
         capped = output.stdout.len() >= MAX_COMMAND_OUTPUT as usize || output.stdout.iter().filter(|&&byte| byte == b'\n').count() >= 1000;
         let text = String::from_utf8_lossy(&output.stdout);
-        note_oom_kill(dir, before_boot(&text, kill_until), pid);
+        note_oom_kill(dir, in_session(&text, started, kill_until), pid);
         parse_journal(&text)
     } else {
         let _ = std::fs::write(dir.join("os-gpu-events.status"), public_status(None));
@@ -219,12 +221,12 @@ fn kernel_status(records: &[String], capped: bool) -> String {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub fn collect(_dir: &Path, _unix: Option<u64>, _pid: u32) {}
+pub fn collect(_dir: &Path, _unix: Option<u64>, _pid: u32, _started: u64) {}
 
 /// Windows' own records are read without the process: its watcher saw how
 /// the viewer ended.
 #[cfg(windows)]
-pub fn collect(dir: &Path, unix: Option<u64>, _pid: u32) {
+pub fn collect(dir: &Path, unix: Option<u64>, _pid: u32, _started: u64) {
     let Some(unix) = unix else {
         let _ = std::fs::write(dir.join("os-gpu-events.status"), "not collected: crash time unavailable");
         return;
@@ -575,12 +577,16 @@ fn fallback_until(boot: &SessionBoot, since: u64, until: u64) -> Option<u64> {
         .then(|| boot.next.map_or(until, |next| until.min(next)))
 }
 
-/// The journal lines of the session's boot: a kill line dated in the next
-/// boot (the query ends on its whole second) is another process's.
+/// The journal lines of the session's process, from its start to the next
+/// boot. The window opens 120 s before the last sign of life, and the
+/// process's pid may have been another's before it started: a process of
+/// an earlier session, or of the boot before a restart. A kill line dated
+/// in the next boot (the query ends on its whole second) is another
+/// process's too.
 #[cfg(target_os = "linux")]
-fn before_boot(text: &str, restarted: Option<u64>) -> impl Iterator<Item = &str> {
+fn in_session(text: &str, started: u64, restarted: Option<u64>) -> impl Iterator<Item = &str> {
     text.lines()
-        .filter(move |line| journal_unix(line).is_some_and(|time| restarted.is_none_or(|boot| time < boot)))
+        .filter(move |line| journal_unix(line).is_some_and(|time| time >= started && restarted.is_none_or(|boot| time < boot)))
 }
 
 /// The `dmesg --time-format=raw` lines dated inside the window.
@@ -680,10 +686,10 @@ mod tests {
                     1060.2 host kernel: Out of memory: Killed process 9 (y)\n\
                     not dated";
         assert_eq!(
-            before_boot(text, Some(1_060)).collect::<Vec<_>>(),
+            in_session(text, 0, Some(1_060)).collect::<Vec<_>>(),
             ["1059.9 host kernel: Out of memory: Killed process 9 (x)"]
         );
-        assert_eq!(before_boot(text, None).count(), 2);
+        assert_eq!(in_session(text, 0, None).count(), 2);
     }
 
     #[test]
@@ -742,6 +748,32 @@ mod tests {
             None
         );
         assert_eq!(session_boot(r#"[{"boot_id":"-n","first_entry":0}]"#, 1_000, current), None);
+    }
+
+    #[test]
+    fn a_kill_before_the_session_started_is_another_process_with_its_pid() {
+        // The kernel killed pid 4242 at 1_000; the session's process, pid
+        // 4242 again, started at 1_050 and gave its last sign of life at
+        // 1_100, so the window opens at 980.
+        let before = "1000.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
+        let after = "1090.5 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
+        let journal = format!("{before}\n");
+        assert_eq!(oom_kill_of(in_session(&journal, 1_050, None), 4242), None);
+        assert_eq!(oom_kill_of(in_session(&journal, 1_050, Some(5_000)), 4242), None);
+        let journal = format!("{before}\n{after}\n");
+        assert_eq!(oom_kill_of(in_session(&journal, 1_050, None), 4242), Some(after));
+        // A kill in the session's first second still counts.
+        let first = "1050.0 host kernel: Out of memory: Killed process 4242 (aurora-viewer)";
+        assert_eq!(oom_kill_of(in_session(first, 1_050, None), 4242), Some(first));
+        // dmesg, booted at 900: the same kills 100 s and 190 s after boot;
+        // the kill search opens at the session's start, past the window's.
+        let dmesg = "[ 100.5] Out of memory: Killed process 4242 (aurora-viewer)\n";
+        assert_eq!(oom_kill_of(dmesg_in_window(dmesg, 900, 1_050, 1_400), 4242), None);
+        let dmesg = "[ 100.5] Out of memory: Killed process 4242 (x)\n[ 190.5] Out of memory: Killed process 4242 (y)\n";
+        assert_eq!(
+            oom_kill_of(dmesg_in_window(dmesg, 900, 1_050, 1_400), 4242),
+            Some("[ 190.5] Out of memory: Killed process 4242 (y)")
+        );
     }
 
     #[test]
