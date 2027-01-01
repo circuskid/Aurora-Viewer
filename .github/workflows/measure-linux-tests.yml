@@ -1,6 +1,6 @@
 name: Measure the Linux test build
 
-# One measuring run: why the Linux test job is lost at times in "Tests"
+# Measuring runs: why the Linux test job is lost at times in "Tests"
 
 on:
   push:
@@ -27,6 +27,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev
+      - name: Swap space for the test build
+        continue-on-error: true
+        run: |
+          free -m; swapon --show; df -h /
+          swap=$(awk '/^SwapTotal/ { print int($2 / 1048576) }' /proc/meminfo)
+          free=$(df --output=avail -k / | tail -n 1 | tr -dc 0-9)
+          if [ "$swap" -ge 8 ]; then
+            echo "Enough swap already"
+          elif [ "$free" -lt $((20 * 1048576)) ]; then
+            echo "::warning::Only $((free / 1048576)) GB free: no swap added, the test build may run out of memory"
+          else
+            # a file that does not become swap must not keep 8 GB of the disk
+            { sudo fallocate -l 8G /swapfile-tests &&
+              sudo chmod 600 /swapfile-tests &&
+              sudo mkswap /swapfile-tests &&
+              sudo swapon /swapfile-tests; } ||
+              { sudo rm -f /swapfile-tests; exit 1; }
+            free -m
+          fi
       - name: Measure
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,11 +82,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        swap: [as it is, 8 GB more]
-        run: [1, 2, 3]
-    name: tests, swap ${{ matrix.swap }}, ${{ matrix.run }}
+        parts: [as it is]
+        run: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - { parts: '64', run: 1 }
+          - { parts: '64', run: 2 }
+          - { parts: '64', run: 3 }
+          - { parts: '64', run: 4 }
+    name: tests, parts ${{ matrix.parts }}, ${{ matrix.run }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,13 +101,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev
-      - name: Swap space
-        if: matrix.swap == '8 GB more'
+      - name: Swap space for the test build
+        continue-on-error: true
         run: |
-          sudo fallocate -l 8G /swapfile-tests
-          sudo chmod 600 /swapfile-tests
-          sudo mkswap /swapfile-tests
-          sudo swapon /swapfile-tests
+          free -m; swapon --show; df -h /
+          swap=$(awk '/^SwapTotal/ { print int($2 / 1048576) }' /proc/meminfo)
+          free=$(df --output=avail -k / | tail -n 1 | tr -dc 0-9)
+          if [ "$swap" -ge 8 ]; then
+            echo "Enough swap already"
+          elif [ "$free" -lt $((20 * 1048576)) ]; then
+            echo "::warning::Only $((free / 1048576)) GB free: no swap added, the test build may run out of memory"
+          else
+            # a file that does not become swap must not keep 8 GB of the disk
+            { sudo fallocate -l 8G /swapfile-tests &&
+              sudo chmod 600 /swapfile-tests &&
+              sudo mkswap /swapfile-tests &&
+              sudo swapon /swapfile-tests; } ||
+              { sudo rm -f /swapfile-tests; exit 1; }
+            free -m
+          fi
       - name: Measure
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +127,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           nproc; free -m; swapon --show; df -h /
-          sudo -E setsid nice -n -15 bash .github/measure-memory.sh "memory, swap ${{ matrix.swap }}, ${{ matrix.run }}" > /tmp/measure.out 2>&1 < /dev/null &
+          sudo -E setsid nice -n -15 bash .github/measure-memory.sh "memory, parts ${{ matrix.parts }}, ${{ matrix.run }}" > /tmp/measure.out 2>&1 < /dev/null &
           sleep 8; cat /tmp/measure.out
           for p in $(pgrep -f measure-memory.sh); do echo -900 | sudo tee /proc/$p/oom_score_adj > /dev/null || true; done
       - name: Rust stable
@@ -103,7 +139,7 @@ jobs:
         with:
           name: linux-tests
       - name: Tests
-        run: cargo test --profile ci --workspace --locked
+        run: cargo test --profile ci --workspace --locked ${{ matrix.parts == '64' && '--config profile.ci.package.aurora-viewer.codegen-units=64' || '' }}
       - name: The whole log
         if: always()
         run: cat /tmp/memory.log
